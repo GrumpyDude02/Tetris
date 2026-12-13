@@ -4,10 +4,13 @@ from Primitives.Game import Game
 from Editor import Editor
 from GameStates import GameStates
 import sys, pygame, json, os
+from AI.agent import Agent
+from AI.encoding import BOARD_CHANNELS, META_DIM
+from Primitives.GameActions import Action
 
 
 os.environ["SDL_VIDEO_CENTERED"] = "1"
-
+ALLOW_PAUSE = False
 
 class Main:
     class Settings:
@@ -141,7 +144,7 @@ class Main:
         pygame.display.set_caption("Tetris")
         self.main_font = pygame.font.Font("Assets/Font/OpenSans-ExtraBold.ttf", self.settings.font_size)
         self.clock = pygame.time.Clock()
-        self.state = GameStates.initilized
+        self.state = GameStates.classic_settings
         self.last_played = None
         self.pending_state = None
         self.previous_state_for_settings = None
@@ -150,7 +153,35 @@ class Main:
         self.transition_surface.fill(gp.BLACK)
         self.alpha = 255
         self.transition_surface.set_alpha(self.alpha)
-        self.data = ()
+        self.init_ai_stuff()
+
+    def init_ai_stuff(self):
+        self.data = {
+                    "Mode": Game.Classic,
+                    "Shape": "All",
+                    "Grid": None,
+                    "Level": 1,
+                    "LockSpeed": False,
+                        }
+        self.agent = Agent(
+            actions=len(Action),
+            board_shape=(BOARD_CHANNELS, gp.BOARD_Y_CELL_NUMBER, gp.PLAYABLE_AREA_CELLS),
+            meta_dim=META_DIM,
+            # Auto-scales: 4096 steps (bs=256) on CUDA GPU; 2048 steps (bs=128) on CPU
+            actor_lr=3e-5,
+            critic_lr=3e-4,
+            epoch=4,
+            l_clip=0.15,
+            c2=0.002,
+            target_kl=0.015,
+            kl_ref_coef=0.08,
+            critic_warmup_updates=5,
+        )
+        self.loaded_checkpoint = self.agent.load_models()
+        if self.loaded_checkpoint:
+            print("Loaded PPO checkpoint from ppo/")
+
+
 
     def set_state(self, new_state, pending_state: str = None, last_played_mode=None):
         """last_state used for when pausing the game"""
@@ -163,21 +194,10 @@ class Main:
     def start_game(self):
         self.Game = Game(self, GameStates.game)
 
-        self.MainMenu = GameMenus.MainMenu(self, GameStates.main_menu, self.shared_bg)
-        self.Pause = GameMenus.PauseScreen(self, GameStates.paused)
-
-        self.SettingsMenu = GameMenus.SettingsMenu(self, GameStates.in_settings, bg=self.shared_bg)
-        self.VideoSettings = GameMenus.VideoMenu(self, GameStates.video_settings, backdround=self.shared_bg)
-        self.SoundSettings = GameMenus.SoundMenu(self, GameStates.sound_settings, backdround=self.shared_bg)
+        self.GameOver = GameMenus.GameOver(self, GameStates.game_over)
 
         self.ClassicSettings = GameMenus.ClassicSettings(self, GameStates.classic_settings, self.shared_bg)
-        self.CustomSettings = GameMenus.CustomSettings(self, GameStates.custom_settings)
-        self.DigSettings = GameMenus.DigSettings(self, GameStates.dig_settings)
 
-        self.GameOver = GameMenus.GameOver(self, GameStates.game_over)
-        self.PracticeMenu = GameMenus.PracticeMenu(self, GameStates.practice_settings)
-
-        self.set_state(GameStates.main_menu)
         self.loop()
 
     def update_windows_style(self):
@@ -197,69 +217,35 @@ class Main:
             (self.settings.width, self.settings.height), self.window_style | pygame.HWSURFACE, depth=bit_depth
         )
         self.editor.resize()
-        self.MainMenu.resize()
-        self.Pause.resize()
-
-        self.SettingsMenu.resize()
-        self.SoundSettings.resize()
-        self.VideoSettings.resize()
-
-        self.ClassicSettings.resize()
-        self.PracticeMenu.resize()
-        self.CustomSettings.resize()
-        self.DigSettings.resize()
         self.GameOver.resize()
+        self.ClassicSettings.resize()
+
         self.Game.resize()
 
     def loop(self):
         while self.state != GameStates.quitting:
             if self.state is GameStates.game:
-                self.Game.loop()
-
-            elif self.state == GameStates.main_menu:
-                self.previous_state_for_settings = GameStates.main_menu
-                self.MainMenu.loop()
-
-            elif self.state == GameStates.in_settings:
-                self.SettingsMenu.loop(self.previous_state_for_settings)
-
-            elif self.state == GameStates.video_settings:
-                self.VideoSettings.loop()
-
-            elif self.state == GameStates.sound_settings:
-                self.SoundSettings.loop()
+                try:
+                    self.Game.loop()
+                except:
+                    self.Game.init_mode(self.data)
 
             elif self.state == GameStates.classic_settings:
-                self.data = self.ClassicSettings.loop()
+                #self.data = self.ClassicSettings.loop()
                 self.Game.init_mode(self.data)
-
-            elif self.state == GameStates.practice_settings:
-                self.data = self.PracticeMenu.loop()
-                self.Game.init_mode(self.data)
-
-            elif self.state == GameStates.custom_settings:
-                self.data = self.CustomSettings.loop()
-                self.Game.init_mode(self.data)
-
-            elif self.state == GameStates.dig_settings:
-                self.data = self.DigSettings.loop()
-                self.Game.init_mode(self.data)
-
-            elif self.state == GameStates.changing_res:
-                self.resize()
-                self.set_state(self.pending_state)
-
-            elif self.state == GameStates.paused:
-                self.previous_state_for_settings = GameStates.paused
-                self.Pause.loop(self.Game.main_surface)
+                self.set_state(GameStates.game)
 
             elif self.state == GameStates.resetting:
                 self.Game.reset_game()
                 self.Game.init_mode(self.data)
-                self.set_state(self.pending_state)
+                self.set_state(GameStates.game)
 
             elif self.state == GameStates.game_over:
-                self.GameOver.loop(self.Game.main_surface)
+                self.set_state(GameStates.resetting)
+
+            elif self.state == GameStates.changing_res:
+                self.resize()
+                self.set_state(self.pending_state)
 
             else:
                 print("Failed to enter", self.state)

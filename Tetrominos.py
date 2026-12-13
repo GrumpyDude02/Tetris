@@ -3,6 +3,7 @@ from copy import deepcopy
 import Globals as gp
 from Tools.functions import mod
 from Block import block
+from Primitives.GameActions import Action
 from pygame.math import Vector2 as v
 
 
@@ -17,21 +18,28 @@ class Tetrominos:
     preview = "preview"
 
     lock_delay = 500
+    max_lock_resets = 15
     lock_start_time = 0
     animation_start = 0
     flashing_animation_time = 50
-    last_key = None
-    down_pressed = False
 
     def __init__(self, pivot_pos: pygame.Vector2, shape: str, block_width, block_spacing: int = 1, state="falling") -> None:
         self.state = Tetrominos.falling if state == "falling" else Tetrominos.preview
-        self.pivot = pivot_pos
+        self.pivot = v(pivot_pos[0], pivot_pos[1])
         self.shape = shape
         self.color = gp.SHAPES[self.shape][1]
         self.rotation_index = 0
         self.blocks = [
             block((pos + self.pivot), block_width, self.color, self, block_spacing) for pos in gp.SHAPES[self.shape][0]
         ]
+        self.last_key = None
+        self.down_pressed = False
+        self.lock_start_time = 0
+        self.animation_start = 0
+        self.lock_resets = 0
+        self.lowest_row = max(int(b.map_pos[1]) for b in self.blocks)
+        self._visited_xs = {int(self.pivot[0])}
+        self._visited_poses = {(int(self.pivot[0]), self.rotation_index % 4)}
         self.center = self.blocks[0]
         self.acc = 0
         self.collision_direction = [None, None]
@@ -47,64 +55,92 @@ class Tetrominos:
             self.offset_list = gp.OFFSETS_I
 
     # (True -> hard-dropped | False -> going down, cell numbers to bottom, rotation_index)
-    def handle_events(self, current_time, events: list[pygame.Event], placed_blocks: list[list], dt: float, sounds) -> tuple:
-        if self.animate:
-            return
-        Tetrominos.down_pressed = False
-        keys = pygame.key.get_pressed()
-        for event in events:
-            if event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_UP:
-                    sounds.play("rotate")
-                    return (None, None, self.SRS_rotate(True, 1, placed_blocks, current_time))
-                elif event.key == pygame.K_z:
-                    sounds.play("rotate")
-                    return (None, None, self.SRS_rotate(False, 1, placed_blocks, current_time))
-                elif event.key == pygame.K_a:
-                    sounds.play("rotate")
-                    return (None, None, self.SRS_rotate(True, 2, placed_blocks, current_time))
-                elif event.key == pygame.K_SPACE and not Tetrominos.down_pressed:
-                    self.start_animation(current_time)
-                    sounds.play("harddrop")
-                    return (True, self.hard_drop(placed_blocks), None)
+    def apply_actions(
+        self,
+        actions: list[Action],
+        current_time: float,
+        placed_blocks: list[list],
+        dt: float,
+        sounds=None,
+        instant_move: bool = False,
+    ) -> tuple | None:
+        if self.animate or self.state not in (Tetrominos.falling, Tetrominos.locking):
+            return None
+
+        self.down_pressed = False
+
+        # Discrete / single-trigger actions
+        if Action.ROTATE_CW in actions:
+            if sounds: sounds.play("rotate")
+            return (None, None, self.SRS_rotate(True, 1, placed_blocks, current_time))
+        elif Action.ROTATE_CCW in actions:
+            if sounds: sounds.play("rotate")
+            return (None, None, self.SRS_rotate(False, 1, placed_blocks, current_time))
+        elif Action.ROTATE_180 in actions:
+            if sounds: sounds.play("rotate")
+            return (None, None, self.SRS_rotate(True, 2, placed_blocks, current_time))
+        elif Action.HARD_DROP in actions and not self.down_pressed:
+            if not instant_move:
+                self.start_animation(current_time)
+            if sounds:
+                sounds.play("harddrop")
+            return (True, self.hard_drop(placed_blocks, instant_lock=instant_move), None)
+
+        # Continuous / held actions
+        if instant_move:
+            if Action.RIGHT in actions:
+                if sounds: sounds.play("hit")
+                self.move("right", current_time, placed_blocks)
+            if Action.LEFT in actions:
+                if sounds: sounds.play("hit")
+                self.move("left", current_time, placed_blocks)
+            if Action.SOFT_DROP in actions and self.state != Tetrominos.locking:
+                self.down_pressed = True
+                return (False, self.move("down", current_time, placed_blocks), None)
+            return None
 
         self.key_held_time += dt * 1000
-        if keys[pygame.K_RIGHT]:
+        if Action.RIGHT in actions:
             self.handle_hmov(current_time, sounds, "right", placed_blocks)
-        if keys[pygame.K_LEFT]:
+        if Action.LEFT in actions:
             self.handle_hmov(current_time, sounds, "left", placed_blocks)
 
-        if not (keys[pygame.K_RIGHT] or keys[pygame.K_LEFT]):
-            Tetrominos.last_key = None
+        if Action.RIGHT not in actions and Action.LEFT not in actions:
+            self.last_key = None
             self.key_held_time = 0
 
-        if keys[pygame.K_DOWN] and current_time - self.VUpdate > gp.MOVE_DELAY and self.state != Tetrominos.locking:
-            Tetrominos.down_pressed = True
+        if Action.SOFT_DROP in actions and current_time - self.VUpdate > gp.MOVE_DELAY and self.state != Tetrominos.locking:
+            self.down_pressed = True
             self.VUpdate = current_time
             return (False, self.move("down", current_time, placed_blocks), None)
+
         return None
 
+
     def handle_hmov(self, current_time, sounds, direction, placed_blocks):
-        if Tetrominos.last_key is None:
-            Tetrominos.last_key = 1
-            sounds.play("hit")
+        if self.last_key is None:
+            self.last_key = 1
+            if sounds:
+                sounds.play("hit")
             self.move(direction, current_time, placed_blocks)
         elif current_time - self.HUpdate > gp.MOVE_DELAY and self.key_held_time > 250:
             self.HUpdate = current_time
-            sounds.play("hit")
+            if sounds:
+                sounds.play("hit")
             self.move(direction, current_time, placed_blocks)
 
     def update_animation(self, current_time, placed_blocks, sound):
         if self.state == Tetrominos.locking:
             self.color = (min(self.color[0] + 15, 255), min(self.color[1] + 15, 255), min(self.color[2] + 15, 255))
             self.set_color(self.color)
-            if current_time - Tetrominos.lock_start_time > Tetrominos.lock_delay:
+            if current_time - self.lock_start_time > Tetrominos.lock_delay:
                 self.state = Tetrominos.is_set
-                sound.play("locking")
+                if sound:
+                    sound.play("locking")
 
         elif self.state == Tetrominos.hard_dropped:
             self.set_color()
-            if current_time - Tetrominos.animation_start > Tetrominos.flashing_animation_time:
+            if current_time - self.animation_start > Tetrominos.flashing_animation_time:
                 self.state = Tetrominos.is_set
 
         if self.state == Tetrominos.is_set:
@@ -119,11 +155,21 @@ class Tetrominos:
         self.acc += gp.LEVEL_SPEED[level] * dt * gp.GAME_SPEED
         if not self.blocks:
             self.state = Tetrominos.destroy
-        if self.state == Tetrominos.is_set:
+        if self.state in (Tetrominos.is_set, Tetrominos.hard_dropped):
             return
         if self.acc > 1:
             self.acc = 0
             self.move("down", current_time, placed_blocks)
+        if self.state == Tetrominos.falling and self.collide(gp.MOVES["down"], placed_blocks):
+            self.state = Tetrominos.locking
+            self.lock_start_time = current_time
+            self.max_row = self.blocks[0].map_pos[1]
+            new_lowest = max(int(b.map_pos[1]) for b in self.blocks)
+            if new_lowest > self.lowest_row:
+                self.lowest_row = new_lowest
+                self.lock_resets = 0
+            if self.lock_resets >= Tetrominos.max_lock_resets:
+                self.lock_start_time = current_time - Tetrominos.lock_delay - 1
 
     def smooth_fall(self, level, dt, placed_blocks: list[list[block]] = None):
         movement = v(0, gp.LEVEL_SPEED[level - 1] * dt * gp.GAME_SPEED)
@@ -144,12 +190,18 @@ class Tetrominos:
         if not self.collide(direction_vec, placed_blocks):
             self.collision_direction = [direction, False]
 
-            if self.state == Tetrominos.locking:
-                self.rest_lock_timer(current_time)
-
             for block in self.blocks:
                 block.move(direction_vec)
             self.pivot += direction_vec
+
+            new_lowest = max(int(b.map_pos[1]) for b in self.blocks)
+            if new_lowest > self.lowest_row:
+                self.lowest_row = new_lowest
+                self.lock_resets = 0
+
+            if self.state == Tetrominos.locking:
+                self._on_lock_action(current_time, placed_blocks)
+
             a = min(self.blocks, key=lambda x: x.map_pos[1]).map_pos[1]
             if direction_vec == gp.MOVES["down"] and a > self.max_row:
                 self.max_row = a
@@ -157,21 +209,33 @@ class Tetrominos:
 
         elif (
             direction_vec == gp.MOVES["down"]
-            and not Tetrominos.down_pressed
+            and not self.down_pressed
             and self.state is not Tetrominos.hard_dropped
             and self.state is not Tetrominos.locking
         ):
-            Tetrominos.lock_start_time = current_time
+            self.lock_start_time = current_time
             self.state = Tetrominos.locking
             self.max_row = self.blocks[0].map_pos[1]
+            new_lowest = max(int(b.map_pos[1]) for b in self.blocks)
+            if new_lowest > self.lowest_row:
+                self.lowest_row = new_lowest
+                self.lock_resets = 0
         return 0
 
-    def hard_drop(self, placed_blocks: list[list]) -> int:
+    def hard_drop(self, placed_blocks: list[list], instant_lock: bool = False) -> int:
+        if self.state not in (Tetrominos.falling, Tetrominos.locking):
+            return 0
         translate = self.project(placed_blocks)
+        self.pivot[1] += translate
         for block in self.blocks:
             block.map_pos[1] = block.map_pos[1] + translate
             placed_blocks[int(block.map_pos[1])][int(block.map_pos[0])] = block
-        self.state = Tetrominos.hard_dropped
+        if instant_lock:
+            self.animate = False
+            self.reset_color()
+            self.set_blocks(placed_blocks)
+        else:
+            self.state = Tetrominos.hard_dropped
         return translate
 
     def project(self, placed_blocks) -> int:
@@ -179,12 +243,15 @@ class Tetrominos:
         while translate < gp.BOARD_Y_CELL_NUMBER:
             if any(
                 int(block.map_pos[1]) + translate >= gp.BOARD_Y_CELL_NUMBER
-                or placed_blocks[int(block.map_pos[1]) + translate][int(block.map_pos[0])]
+                or (
+                    int(block.map_pos[1]) + translate >= 0
+                    and placed_blocks[int(block.map_pos[1]) + translate][int(block.map_pos[0])]
+                )
                 for block in self.blocks
             ):
                 break
             translate += 1
-        return translate - 1
+        return max(0, translate - 1)
 
     def collide(self, dir: pygame.Vector2, placed_blocks) -> bool:
         for block in self.blocks:
@@ -248,35 +315,47 @@ class Tetrominos:
     def SRS_rotate(self, clockwise: bool, turns, placed_blocks: list[list[block]] = None, current_time: float = 0) -> int:
         if self.shape == "O" or not placed_blocks or self.state not in (Tetrominos.falling, Tetrominos.locking):
             return 0
-        old_blocks = deepcopy(self.blocks)
+        old_positions = [b.map_pos.copy() for b in self.blocks]
         old_r_index = self.rotation_index
         self.rotation_index = mod(self.rotation_index + turns, 4) if clockwise else mod(self.rotation_index - turns, 4)
         rot = 1 if clockwise else -1
         for i in range(0, turns):
-            for block in self.blocks:
-                temp = block.map_pos - self.pivot
-                block.map_pos[0] = -temp[1] * rot + self.pivot[0]
-                block.map_pos[1] = temp[0] * rot + self.pivot[1]
+            for b in self.blocks:
+                temp = b.map_pos - self.pivot
+                b.map_pos[0] = -temp[1] * rot + self.pivot[0]
+                b.map_pos[1] = temp[0] * rot + self.pivot[1]
         for i in range(0, 5):
             offset = self.offset_list[old_r_index][i] - self.offset_list[self.rotation_index][i]
+            if offset[1] < 0 and self.lock_resets >= Tetrominos.max_lock_resets:
+                continue
             if not self.collide(offset, placed_blocks):
                 self.pivot += offset
+                for b in self.blocks:
+                    b.move(offset)
+                new_lowest = max(int(b.map_pos[1]) for b in self.blocks)
+                if new_lowest > self.lowest_row:
+                    self.lowest_row = new_lowest
+                    self.lock_resets = 0
                 if self.state is Tetrominos.locking:
-                    self.rest_lock_timer(current_time)
-                for block in self.blocks:
-                    block.move(offset)
+                    self._on_lock_action(current_time, placed_blocks)
+                elif offset[1] < 0:
+                    self.lock_resets += 1
                 return i
-        self.blocks = old_blocks
+        for b, pos in zip(self.blocks, old_positions):
+            b.map_pos = pos
         self.rotation_index = old_r_index
-        self.center = self.blocks[0]
         return 0
 
     def set_pos(self, new_pos: pygame.Vector2) -> None:
         for block in self.blocks:
             block.map_pos -= self.pivot
             block.map_pos += new_pos
-        self.pivot = new_pos
+        self.pivot = v(new_pos[0], new_pos[1])
         self.max_row = new_pos[1]
+        self.lock_resets = 0
+        self.lowest_row = max(int(b.map_pos[1]) for b in self.blocks)
+        self._visited_xs = {int(self.pivot[0])}
+        self._visited_poses = {(int(self.pivot[0]), self.rotation_index % 4)}
 
     def set_blocks(self, placed_blocks):
         self.state = Tetrominos.is_set
@@ -323,9 +402,26 @@ class Tetrominos:
 
     def start_animation(self, start_time):
         self.animate = True
-        Tetrominos.animation_start = start_time
+        self.animation_start = start_time
+
+    def _on_lock_action(self, current_time, placed_blocks):
+        """Enforce Tetris Guideline Extended Placement Lock Down (no infinite spin)."""
+        self.lock_resets += 1
+        still_grounded = self.collide(gp.MOVES["down"], placed_blocks)
+        if self.lock_resets >= Tetrominos.max_lock_resets:
+            if still_grounded:
+                # Exhausted lock resets while grounded -> force immediate lock on next update
+                self.lock_start_time = current_time - Tetrominos.lock_delay - 1
+            else:
+                self.reset_color()
+                self.state = Tetrominos.falling
+        elif still_grounded:
+            self.reset_color()
+            self.lock_start_time = current_time
+        else:
+            self.rest_lock_timer(current_time)
 
     def rest_lock_timer(self, current_time):
         self.reset_color()
         self.state = Tetrominos.falling
-        Tetrominos.lock_start_time = current_time
+        self.lock_start_time = current_time

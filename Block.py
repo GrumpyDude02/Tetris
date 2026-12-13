@@ -71,7 +71,7 @@ class block:
         return bool(placed_blocks[int(pos.y)][int(pos.x)])
 
     def in_bounds(self, pos):
-        return (0 <= pos.x < gp.PLAYABLE_AREA_CELLS) and pos.y < gp.BOARD_Y_CELL_NUMBER
+        return (0 <= pos.x < gp.PLAYABLE_AREA_CELLS) and (0 <= pos.y < gp.BOARD_Y_CELL_NUMBER)
 
     def collide(self, pos: pygame.Vector2, placed_blocks: list[list]) -> bool:
         if self.in_bounds(pos) and not self.overlap(pos, placed_blocks):

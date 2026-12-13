@@ -13,8 +13,8 @@ class Timer:
     def current_time(self) -> float:
         return time.time()
 
-    def update_dt(self):
-        curr_time = time.time()
+    def update_dt(self, current_time=None):
+        curr_time = time.time() if curr_time is None else current_time
         self.dt = curr_time - self.last_update_time
         self.last_update_time = curr_time
 

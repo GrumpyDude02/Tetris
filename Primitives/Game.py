@@ -6,6 +6,11 @@ import Globals as gp
 from Tetrominos import Tetrominos
 import Block
 from copy import deepcopy
+from .GameActions import Action
+from AI.reward import board_metrics, compute_reward
+from AI.encoding import encode_critic_extra, encode_state
+from AI.visualizer import RewardVisualizer
+from AI.imitation import warm_start_agent
 
 preview_pos = pygame.Vector2(1, 5)
 
@@ -65,6 +70,7 @@ def reset_board(placed_blocks: int, tetrominos: int):
 
 
 class Game:
+    ALLOW_PAUSE = False
     start_time = 0
     last_time = 0
     drop_effect_last_tick = 0
@@ -177,6 +183,7 @@ class Game:
         self.completed_sets = 1
         self.cleared_rows = 0
         self.preview_tetrominos = self.current_piece = self.curr_drop_score = self.placed_blocks = self.held_piece = None
+        self.reward_visualizer = RewardVisualizer()
         self.generate_stars()
 
     def init_mode(self, data: dict):
@@ -370,6 +377,17 @@ class Game:
             pygame.draw.circle(self.main_surface, particle.color, particle.pos, particle.size)
         self.draw_board()
         self.draw_HUD()
+        if self.reward_visualizer and self.reward_visualizer.visible:
+            preview_right = int(
+                elements_coor["preview_surface"][0] * self.settings.width
+                + preview_surf_scale[0] * self.settings.cell_size
+            )
+            margin = max(10, int(0.01 * self.settings.width))
+            viz_x = preview_right + margin
+            viz_w = self.settings.width - viz_x - margin
+            viz_y = int(0.04 * self.settings.height)
+            viz_h = self.settings.height - 2 * viz_y
+            self.reward_visualizer.draw(self.main_surface, pygame.Rect(viz_x, viz_y, viz_w, viz_h))
         self.game.screen.blit(self.main_surface, (0, 0))
 
     def draw_HUD(self, target_lines: str = "\u221E") -> None:
@@ -580,35 +598,61 @@ class Game:
                 shift_blocks_down(self.placed_blocks, gp.PLAYABLE_AREA_CELLS, i)
             return
 
-    def update(self):
+    def clear_lines_instant(self, cleared_rows: list[int]) -> None:
+        for row in cleared_rows:
+            for col in range(gp.PLAYABLE_AREA_CELLS):
+                block = self.placed_blocks[row][col]
+                if block is not None:
+                    if block.tetromino is not None and block in block.tetromino.blocks:
+                        block.tetromino.blocks.remove(block)
+                    elif self.blocks_to_draw and block in self.blocks_to_draw:
+                        self.blocks_to_draw.remove(block)
+                    self.placed_blocks[row][col] = None
+        for row in cleared_rows:
+            shift_blocks_down(self.placed_blocks, gp.PLAYABLE_AREA_CELLS, row)
+
+    def update(self, fixed_dt: float = None, headless: bool = False, training : bool = False):
         self.destroy = []
         cleared_rows_num = 0
         wasSet = False
+        prev_score = self.score
 
-        self.current_time = self.timer.current_time() * 1000
-        self.timer.update_dt()
-        self.dt = min(self.timer.delta_time(), 0.066)
-        self.timer.update_timer()
-        self.game.clock.tick(gp.FPS)
-        for particle in self.particles:
-            particle.update(self.dt, 5, self.current_time)
-            if particle.done:
-                self.particles.remove(particle)
+        if fixed_dt is None:
+            self.current_time = self.timer.current_time() * 1000
+            self.timer.update_dt()
+            self.dt = min(self.timer.delta_time(), 0.066)
+            self.timer.update_timer()
+            self.game.clock.tick(gp.FPS)    
+        else:
+            self.dt = fixed_dt
+            self.current_time += self.dt * 1000.0
 
-        for star in self.stars:
-            star.pos[1] += 20 * self.dt
-            if star.pos[1] > self.settings.height + 10:
-                star.pos = [random.randint(0, self.settings.width), -50]
+        if not headless:
+            for particle in self.particles[:]:
+                particle.update(self.dt, 5, self.current_time)
+                if particle.done:
+                    self.particles.remove(particle)
 
+            for star in self.stars:
+                star.pos[1] += 20 * self.dt
+                if star.pos[1] > self.settings.height + 10:
+                    star.pos = [random.randint(0, self.settings.width), -50]
+
+        # 3. Piece locking & queue updates
         if self.current_piece.state == Tetrominos.is_set:
             wasSet = True
             self.cleared_rows = check_line(self.placed_blocks)
             cleared_rows_num = len(self.cleared_rows)
 
             if cleared_rows_num > 0:
-                self.start_clear_animation()
+                if headless:
+                    self.clear_lines_instant(self.cleared_rows)
+                else:
+                    self.start_clear_animation()
 
+            
             self.tetrominos.append(self.current_piece)
+
             if self.mode is Game.Classic or self.shape == "All":
                 self.current_piece = self.update_queue()
                 self.set_shapes()
@@ -619,46 +663,106 @@ class Game:
         elif self.current_piece.state == Tetrominos.is_held:
             if self.mode is Game.Classic or self.shape == "All":
                 self.current_piece = self.update_queue()
+                
                 self.set_shapes()
             else:
                 self.current_piece = Tetrominos(gp.SPAWN_LOCATION, self.shape, self.settings.cell_size)
             self.switch_available = False
-        if self.increment_level and self.level < 15 and self.cleared_lines > (self.completed_sets + 1) * 10:
+
+        if self.increment_level and self.level < len(gp.LEVEL_SPEED) - 1 and self.cleared_lines > (self.completed_sets + 1) * 10:
             self.level += 1
             self.completed_sets += 1
 
-        self.clear_lines()
+        # 4. Line clear animation & HUD/score update
+        if not headless:
+            self.clear_lines()
         self.update_HUD(wasSet, cleared_rows_num, gp.LINE_NUMBER_SCORE)
+
+        # 5. Active piece gravity & locking
         if not self.animate_line_clear:
-            self.current_piece.update(self.level, self.dt, self.current_time, self.placed_blocks, self.sound)
-        for tetromino in self.destroy:
+            sounds = None if headless else self.sound
+            self.current_piece.update(self.level, self.dt, self.current_time, self.placed_blocks, sounds)
+
+        for tetromino in self.destroy[:]:
             self.destroy.remove(tetromino)
 
-    def handle_events(self):
+        done = game_over(self.placed_blocks, gp.SPAWN_LOCATION[1])
+        if done and not training:
+            self.set_state(GameStates.game_over, self.mode_state)
+
+        return {
+                "placed_blocks": self.placed_blocks,
+                "held_piece": self.held_piece,
+                "current_piece": self.current_piece,
+                "next_shapes": self.next_shapes,
+                "switch_available": self.switch_available,
+                "prev_score": prev_score,
+                "score": self.score,
+                "cleared_lines": cleared_rows_num,
+                "piece_placed": wasSet,
+                "animate_line_clear": self.animate_line_clear,
+                "done": done,
+            }
+
+
+    def get_input(self) -> list[Action]:
+        actions = []
         events = pygame.event.get()
+
         for event in events:
             if event.type == pygame.QUIT:
                 self.set_state(GameStates.quitting)
-            if event.type == pygame.ACTIVEEVENT:
-                if event.state == 2:
+            elif event.type == pygame.ACTIVEEVENT:
+                if event.state == 2 and Game.ALLOW_PAUSE:
                     self.state = Game.paused
                     self.set_state(GameStates.paused, last_played_mode=self.mode_state)
-            if event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_ESCAPE:
+            elif event.type == pygame.VIDEORESIZE:
+                self.settings.set_resolution((event.w, event.h))
+                self.set_state(GameStates.changing_res, self.mode_state)
+                return []
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE and Game.ALLOW_PAUSE:
                     self.set_state(GameStates.paused, last_played_mode=self.mode_state)
                     self.timer.pause_timer()
                     self.music_paused = True
-                if event.key == pygame.K_c:
-                    if self.switch_available or self.held_piece is None:
-                        self.sound.play("hold")
-                    self.swap_pieces()
-            if event.type == pygame.VIDEORESIZE:
-                self.settings.set_resolution((event.w, event.h))
-                self.set_state(GameStates.changing_res, self.mode_state)
-                return
-        if not self.animate_line_clear or self.current_piece.state in (Tetrominos.falling, Tetrominos.locking):
-            self.curr_drop_score = self.current_piece.handle_events(
-                self.current_time, events, self.placed_blocks, self.dt, self.sound
+                elif event.key == pygame.K_r:
+                    self.set_state(GameStates.game_over)
+                elif event.key == pygame.K_c:
+                    actions.append(Action.HOLD)
+                elif event.key == pygame.K_UP:
+                    actions.append(Action.ROTATE_CW)
+                elif event.key == pygame.K_z:
+                    actions.append(Action.ROTATE_CCW)
+                elif event.key == pygame.K_a:
+                    actions.append(Action.ROTATE_180)
+                elif event.key == pygame.K_SPACE:
+                    actions.append(Action.HARD_DROP)
+
+        keys = pygame.key.get_pressed()
+        if keys[pygame.K_RIGHT]:
+            actions.append(Action.RIGHT)
+        if keys[pygame.K_LEFT]:
+            actions.append(Action.LEFT)
+        if keys[pygame.K_DOWN]:
+            actions.append(Action.SOFT_DROP)
+
+        return actions
+
+    def apply_actions(self, actions: list[Action], headless: bool = False, instant_move: bool = False):
+        self.curr_drop_score = None
+        if self.animate_line_clear:
+            return
+
+        sounds = None if headless else self.sound
+
+        if Action.HOLD in actions:
+            if sounds and (self.switch_available or self.held_piece is None):
+                sounds.play("hold")
+            self.swap_pieces()
+
+        if self.current_piece.state in (Tetrominos.falling, Tetrominos.locking):
+            self.curr_drop_score = self.current_piece.apply_actions(
+                actions, self.current_time, self.placed_blocks, self.dt, sounds, instant_move=instant_move
             )
 
     def update_queue(self) -> Tetrominos:
@@ -669,15 +773,109 @@ class Game:
             random.shuffle(self.shapes_list)
         return Tetrominos(gp.SPAWN_LOCATION, shape, self.settings.cell_size)
 
+    def train_loop(self, agent, num_steps: int = None, render: bool = True, save_every: int = 10, render_fps: int = 30):
+        if num_steps is None:
+            num_steps = agent.steps
+
+        # One-time DAgger imitation warm-start if no compatible checkpoint was loaded
+        if not getattr(self.game, "loaded_checkpoint", False):
+            pygame.display.set_caption("Tetris PPO | DAgger warm-starting CNN...")
+            warm_start_agent(agent, self)
+            self.game.loaded_checkpoint = True
+
+        step = 0
+        episode = 0
+        updates = 0
+        best_lines = 0
+        state = self.update(fixed_dt=1.0 / 60.0, headless=True, training=True)
+        prev_metrics = board_metrics(state["placed_blocks"])
+
+        while self.game.state == self.mode_state:
+            # 1. Keep Pygame responsive (R: fast/render, V: reward chart, S: save)
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    agent.save_models()
+                    print("Saved PPO checkpoint on exit.")
+                    self.set_state(GameStates.quitting)
+                    return
+                elif event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_r:
+                        render = not render
+                    elif event.key == pygame.K_v:
+                        self.reward_visualizer.visible = not self.reward_visualizer.visible
+                    elif event.key == pygame.K_s:
+                        agent.save_models()
+                        print("Saved PPO checkpoint.")
+
+            # 2. Encode visual board (Actor) + training-only stats (Asymmetric Critic)
+            board, meta = encode_state(state)
+            extra = encode_critic_extra(state["placed_blocks"], prev_metrics)
+            action, log_prob, value = agent.choose_action(board, meta, extra)
+
+            # 3. Step the game with that discrete button (0-frame instant hard-drop lock)
+            chosen_action = Action(action)
+            prev_piece = self.current_piece
+            prev_pose = (id(prev_piece), int(prev_piece.pivot[0]), int(prev_piece.pivot[1]), prev_piece.rotation_index)
+            self.apply_actions([chosen_action], headless=not render, instant_move=True)
+            state = self.update(fixed_dt=1.0 / 60.0, headless=True, training=True)
+
+            cur_piece = self.current_piece
+            cur_pose = (id(cur_piece), int(cur_piece.pivot[0]), int(cur_piece.pivot[1]), cur_piece.rotation_index)
+            state["blocked_action"] = (
+                chosen_action in (Action.LEFT, Action.RIGHT, Action.ROTATE_CW, Action.ROTATE_CCW, Action.ROTATE_180, Action.HOLD)
+                and cur_pose == prev_pose
+            )
+            state["last_action"] = chosen_action
+
+            reward, prev_metrics = compute_reward(state, prev_metrics)
+            self.reward_visualizer.record_step(reward, chosen_action.name, prev_metrics, state["done"])
+            agent.remember(board, meta, extra, action, log_prob, reward, value, float(state["done"]))
+            step += 1
+
+            # 4. Reset immediately on game over
+            if state["done"]:
+                if self.cleared_lines > best_lines:
+                    best_lines = self.cleared_lines
+                episode += 1
+                self.reset_game()
+                self.init_queue()
+                self.current_time = 0
+                state = self.update(fixed_dt=1.0 / 60.0, headless=True, training=True)
+                prev_metrics = board_metrics(state["placed_blocks"])
+
+            # 5. Buffer full -> run pure PPO update
+            if step == num_steps:
+                next_board, next_meta = encode_state(state)
+                next_extra = encode_critic_extra(state["placed_blocks"], prev_metrics)
+                agent.fit(next_board, next_meta, next_extra)
+                self.reward_visualizer.record_update()
+                updates += 1
+                if save_every > 0 and updates % save_every == 0:
+                    agent.save_models()
+                    print(
+                        f"Saved PPO checkpoint | Upd: {updates} | Ep: {episode} "
+                        f"| BestLines: {best_lines}"
+                    )
+                step = 0
+
+            # 6. Draw when rendering is toggled on (capped at render_fps for human-like viewing)
+            if render:
+                pygame.display.set_caption(
+                    f"Tetris CNN-PPO | Ep: {episode} | Lines: {self.cleared_lines} (Best: {best_lines}) | Step: {step}/{num_steps}"
+                )
+                self.draw()
+                pygame.display.flip()
+                self.game.clock.tick(render_fps)
+
     def loop(self):
-        self.music_paused = False
+        self.music_paused = True
         self.timer.start_timer()
         while self.game.state == self.mode_state:
-            if game_over(self.placed_blocks, gp.SPAWN_LOCATION[1]):
-                self.set_state(GameStates.game_over, self.mode_state)
-            pygame.display.set_caption("Tetris FPS:" + str(round(self.game.clock.get_fps())))
-            self.handle_events()
-            self.update()
-            self.draw()
-            pygame.display.flip()
-        self.timer.pause_timer()
+            self.train_loop(self.game.agent)
+        #     pygame.display.set_caption("Tetris FPS:" + str(round(self.game.clock.get_fps())))
+        #     actions = self.get_input()
+        #     self.apply_actions(actions)
+        #     self.update(1.0/gp.FPS, headless=True)
+        #     self.draw()
+        #     pygame.display.flip()
+        # self.timer.pause_timer()
