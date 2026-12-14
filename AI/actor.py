@@ -2,11 +2,13 @@ import os
 import torch
 import torch.nn as nn
 
+from AI.encoding import CAND_META_DIM
+
 
 class Actor(nn.Module):
-    """Visual CNN + metadata Actor outputting 9 discrete human button logits."""
+    """Afterstate CNN + metadata scorer: evaluates each candidate resulting board -> scalar preference logit."""
 
-    def __init__(self, actions: int, board_shape: tuple[int, int, int], meta_dim: int = 74, chkpt_path: str = "ppo"):
+    def __init__(self, board_shape: tuple[int, int, int], meta_dim: int = CAND_META_DIM, chkpt_path: str = "ppo"):
         super().__init__()
         in_channels, rows, cols = board_shape
         self.chkpt_path = os.path.join(chkpt_path, "actor.pt")
@@ -26,7 +28,7 @@ class Actor(nn.Module):
         with torch.no_grad():
             cnn_out_dim = self.conv(torch.zeros(1, in_channels, rows, cols)).shape[1]
 
-        out_layer = nn.Linear(81, actions)
+        out_layer = nn.Linear(128, 1)
         nn.init.orthogonal_(out_layer.weight, gain=0.01)
         nn.init.constant_(out_layer.bias, 0.0)
 
@@ -36,19 +38,23 @@ class Actor(nn.Module):
             nn.ReLU(),
             nn.Linear(256, 128),
             nn.ReLU(),
-            nn.Linear(128, 81),
-            nn.ReLU(),
             out_layer,
         )
 
     def save_checkpoint(self):
         os.makedirs(os.path.dirname(self.chkpt_path), exist_ok=True)
-        torch.save(self.state_dict(), self.chkpt_path)
+        cpu_state = {k: v.detach().cpu() for k, v in self.state_dict().items()}
+        torch.save(cpu_state, self.chkpt_path)
 
     def load_checkpoint(self, device=None):
-        self.load_state_dict(torch.load(self.chkpt_path, map_location=device, weights_only=True))
+        state = torch.load(self.chkpt_path, map_location="cpu", weights_only=True)
+        self.load_state_dict(state)
+        if device is not None:
+            self.to(device)
 
     def forward(self, board: torch.Tensor, meta: torch.Tensor) -> torch.Tensor:
+        if board.dtype != torch.float32:
+            board = board.float()
         board_feat = self.conv(board)
         combined = torch.cat([board_feat, meta], dim=1)
         return self.fc(combined)

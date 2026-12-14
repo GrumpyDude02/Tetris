@@ -5,8 +5,7 @@ from Editor import Editor
 from GameStates import GameStates
 import sys, pygame, json, os
 from AI.agent import Agent
-from AI.encoding import BOARD_CHANNELS, META_DIM
-from Primitives.GameActions import Action
+from AI.encoding import BOARD_CHANNELS, CAND_META_DIM, STATE_META_DIM
 
 
 os.environ["SDL_VIDEO_CENTERED"] = "1"
@@ -164,18 +163,16 @@ class Main:
                     "LockSpeed": False,
                         }
         self.agent = Agent(
-            actions=len(Action),
             board_shape=(BOARD_CHANNELS, gp.BOARD_Y_CELL_NUMBER, gp.PLAYABLE_AREA_CELLS),
-            meta_dim=META_DIM,
-            # Auto-scales: 4096 steps (bs=256) on CUDA GPU; 2048 steps (bs=128) on CPU
-            actor_lr=3e-5,
+            cand_meta_dim=CAND_META_DIM,
+            state_meta_dim=STATE_META_DIM,
+            # Auto-scales: 1024 pcs (bs=64) on CUDA; 512 pcs (bs=32) on DirectML/CPU
+            actor_lr=3e-4,
             critic_lr=3e-4,
-            epoch=4,
-            l_clip=0.15,
-            c2=0.002,
-            target_kl=0.015,
-            kl_ref_coef=0.08,
-            critic_warmup_updates=5,
+            epoch=3,
+            l_clip=0.2,
+            c2=0.01,
+            target_kl=0.02,
         )
         self.loaded_checkpoint = self.agent.load_models()
         if self.loaded_checkpoint:

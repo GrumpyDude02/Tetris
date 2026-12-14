@@ -8,9 +8,9 @@ import Block
 from copy import deepcopy
 from .GameActions import Action
 from AI.reward import board_metrics, compute_reward
-from AI.encoding import encode_critic_extra, encode_state
+from AI.encoding import encode_candidates, encode_critic_state
+from AI.placements import Placement, SHAPE_ROTATIONS, generate_placements, reconstruct_path
 from AI.visualizer import RewardVisualizer
-from AI.imitation import warm_start_agent
 
 preview_pos = pygame.Vector2(1, 5)
 
@@ -696,6 +696,7 @@ class Game:
                 "current_piece": self.current_piece,
                 "next_shapes": self.next_shapes,
                 "switch_available": self.switch_available,
+                "level": self.level,
                 "prev_score": prev_score,
                 "score": self.score,
                 "cleared_lines": cleared_rows_num,
@@ -773,25 +774,50 @@ class Game:
             random.shuffle(self.shapes_list)
         return Tetrominos(gp.SPAWN_LOCATION, shape, self.settings.cell_size)
 
-    def train_loop(self, agent, num_steps: int = None, render: bool = True, save_every: int = 10, render_fps: int = 30):
+    def apply_placement(self, placement: Placement) -> dict:
+        """Apply a BFS-verified final lock placement (including hold, tucks, and SRS spins)."""
+        self.curr_drop_score = None
+
+        if placement.use_hold:
+            if self.held_piece is None:
+                self.swap_pieces()
+                # Pop next piece into current_piece so it matches placement.shape
+                self.update(fixed_dt=1.0 / 60.0, headless=True, training=True)
+            elif self.switch_available:
+                self.swap_pieces()
+
+        piece = self.current_piece
+        piece.pivot = pygame.Vector2(placement.px, placement.py)
+        piece.rotation_index = placement.rot
+        offsets = SHAPE_ROTATIONS[placement.shape][placement.rot]
+        for blk, (dx, dy) in zip(piece.blocks, offsets):
+            blk.map_pos = pygame.Vector2(placement.px + dx, placement.py + dy)
+
+        if placement.is_spin:
+            self.last_spin_kick = f"{placement.shape}-SPIN\n"
+
+        piece.animate = False
+        piece.reset_color()
+        piece.set_blocks(self.placed_blocks)
+
+        return self.update(fixed_dt=1.0 / 60.0, headless=True, training=True)
+
+    def train_loop(self, agent, num_steps: int = None, render: bool = True, save_every: int = 10, render_fps: int = 15):
         if num_steps is None:
             num_steps = agent.steps
-
-        # One-time DAgger imitation warm-start if no compatible checkpoint was loaded
-        if not getattr(self.game, "loaded_checkpoint", False):
-            pygame.display.set_caption("Tetris PPO | DAgger warm-starting CNN...")
-            warm_start_agent(agent, self)
-            self.game.loaded_checkpoint = True
 
         step = 0
         episode = 0
         updates = 0
         best_lines = 0
+        eval_mode = False
+        draw_interval_ms = int(1000 / max(1, render_fps))
+        last_draw_ms = 0
         state = self.update(fixed_dt=1.0 / 60.0, headless=True, training=True)
         prev_metrics = board_metrics(state["placed_blocks"])
 
         while self.game.state == self.mode_state:
-            # 1. Keep Pygame responsive (R: fast/render, V: reward chart, S: save)
+            # 1. Keep Pygame responsive (E: eval argmax/train, W: watch mode, R: fast/render, V: reward chart, S: save)
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     agent.save_models()
@@ -799,7 +825,13 @@ class Game:
                     self.set_state(GameStates.quitting)
                     return
                 elif event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_r:
+                    if event.key == pygame.K_e:
+                        eval_mode = not eval_mode
+                        print(f"Switched to {'EVAL (argmax)' if eval_mode else 'TRAIN (PPO)'} mode.")
+                    elif event.key == pygame.K_w:
+                        self._watch_mode = True
+                        return
+                    elif event.key == pygame.K_r:
                         render = not render
                     elif event.key == pygame.K_v:
                         self.reward_visualizer.visible = not self.reward_visualizer.visible
@@ -807,33 +839,9 @@ class Game:
                         agent.save_models()
                         print("Saved PPO checkpoint.")
 
-            # 2. Encode visual board (Actor) + training-only stats (Asymmetric Critic)
-            board, meta = encode_state(state)
-            extra = encode_critic_extra(state["placed_blocks"], prev_metrics)
-            action, log_prob, value = agent.choose_action(board, meta, extra)
-
-            # 3. Step the game with that discrete button (0-frame instant hard-drop lock)
-            chosen_action = Action(action)
-            prev_piece = self.current_piece
-            prev_pose = (id(prev_piece), int(prev_piece.pivot[0]), int(prev_piece.pivot[1]), prev_piece.rotation_index)
-            self.apply_actions([chosen_action], headless=not render, instant_move=True)
-            state = self.update(fixed_dt=1.0 / 60.0, headless=True, training=True)
-
-            cur_piece = self.current_piece
-            cur_pose = (id(cur_piece), int(cur_piece.pivot[0]), int(cur_piece.pivot[1]), cur_piece.rotation_index)
-            state["blocked_action"] = (
-                chosen_action in (Action.LEFT, Action.RIGHT, Action.ROTATE_CW, Action.ROTATE_CCW, Action.ROTATE_180, Action.HOLD)
-                and cur_pose == prev_pose
-            )
-            state["last_action"] = chosen_action
-
-            reward, prev_metrics = compute_reward(state, prev_metrics)
-            self.reward_visualizer.record_step(reward, chosen_action.name, prev_metrics, state["done"])
-            agent.remember(board, meta, extra, action, log_prob, reward, value, float(state["done"]))
-            step += 1
-
-            # 4. Reset immediately on game over
-            if state["done"]:
+            # 2. BFS over moves & SRS rotations to find every reachable final placement (incl. hold, spins, tucks)
+            placements = generate_placements(state)
+            if not placements:
                 if self.cleared_lines > best_lines:
                     best_lines = self.cleared_lines
                 episode += 1
@@ -842,36 +850,220 @@ class Game:
                 self.current_time = 0
                 state = self.update(fixed_dt=1.0 / 60.0, headless=True, training=True)
                 prev_metrics = board_metrics(state["placed_blocks"])
+                continue
 
-            # 5. Buffer full -> run pure PPO update
-            if step == num_steps:
-                next_board, next_meta = encode_state(state)
-                next_extra = encode_critic_extra(state["placed_blocks"], prev_metrics)
-                agent.fit(next_board, next_meta, next_extra)
+            # 3. Score every resulting afterstate board & pick placement (argmax in eval, sample in train)
+            cand_boards, cand_metas = encode_candidates(placements)
+            state_board, state_meta = encode_critic_state(state, prev_metrics)
+            action_idx, log_prob, value = agent.choose_placement(
+                cand_boards, cand_metas, state_board, state_meta, greedy=eval_mode
+            )
+            chosen = placements[action_idx]
+
+            # 4. Execute the chosen final placement and compute reward
+            state = self.apply_placement(chosen)
+            state["blocked_action"] = False
+            state["is_spin"] = chosen.is_spin
+            state["spin_shape"] = chosen.shape
+            reward, prev_metrics = compute_reward(state, prev_metrics)
+
+            tags = []
+            if chosen.use_hold:
+                tags.append("H")
+            if chosen.is_spin:
+                tags.append("SPIN")
+            tag_str = f" ({','.join(tags)})" if tags else ""
+            action_label = f"{chosen.shape} x{chosen.px} r{chosen.rot}{tag_str}"
+
+            self.reward_visualizer.record_step(reward, action_label, prev_metrics, state["done"])
+            if not eval_mode:
+                agent.remember(
+                    state_board, state_meta, cand_boards, cand_metas,
+                    action_idx, log_prob, reward, value, float(state["done"]),
+                )
+                step += 1
+
+            # 5. Reset immediately on game over (20% of training episodes start at high speed Lv 11-15)
+            if state["done"]:
+                if self.cleared_lines > best_lines:
+                    best_lines = self.cleared_lines
+                episode += 1
+                self.reset_game()
+                self.init_queue()
+                if not eval_mode and random.random() < 0.20:
+                    self.level = random.randint(10, len(gp.LEVEL_SPEED) - 1)
+                self.current_time = 0
+                state = self.update(fixed_dt=1.0 / 60.0, headless=True, training=True)
+                prev_metrics = board_metrics(state["placed_blocks"])
+
+            # 6. Rollout buffer full -> run Afterstate PPO update
+            if not eval_mode and step == num_steps:
+                next_state_board, next_state_meta = encode_critic_state(state, prev_metrics)
+                agent.fit(next_state_board, next_state_meta)
                 self.reward_visualizer.record_update()
                 updates += 1
                 if save_every > 0 and updates % save_every == 0:
                     agent.save_models()
                     print(
-                        f"Saved PPO checkpoint | Upd: {updates} | Ep: {episode} "
-                        f"| BestLines: {best_lines}"
+                        f"Saved PPO checkpoint | Upd: {agent.fit_calls} | Ep: {episode} "
+                        f"| BestLines: {best_lines} | LR: {agent.current_actor_lr:.1e} | c2: {agent.c2:.4f}"
                     )
                 step = 0
 
-            # 6. Draw when rendering is toggled on (capped at render_fps for human-like viewing)
+            # 7. Non-blocking visual refresh (redraws at ~render_fps without sleeping or slowing down training!)
             if render:
-                pygame.display.set_caption(
-                    f"Tetris CNN-PPO | Ep: {episode} | Lines: {self.cleared_lines} (Best: {best_lines}) | Step: {step}/{num_steps}"
-                )
-                self.draw()
-                pygame.display.flip()
-                self.game.clock.tick(render_fps)
+                now_ms = pygame.time.get_ticks()
+                if now_ms - last_draw_ms >= draw_interval_ms:
+                    last_draw_ms = now_ms
+                    mode_tag = "EVAL (argmax)" if eval_mode else f"TRAIN {step}/{num_steps}"
+                    pygame.display.set_caption(
+                        f"Tetris PPO [{mode_tag}] | Ep: {episode} | Lines: {self.cleared_lines} (Best: {best_lines}) "
+                        f"| LR: {agent.current_actor_lr:.1e} | c2: {agent.c2:.4f}"
+                    )
+                    self.draw()
+                    pygame.display.flip()
+
+    def watch_loop(self, agent, move_interval_ms: float = 85.0):
+        """Watch the trained model play at regular human-like speed with real animations & full move/spin replay."""
+        self.reward_visualizer.visible = False
+        paused = False
+        best_lines = 0
+        pending_actions: list[Action] = []
+        active_placement: Placement | None = None
+        last_piece_id = None
+        last_action_ms = 0.0
+        speed_scale = 1.0  # Adjustable live with +/- or UP/DOWN
+
+        state = self.update(fixed_dt=1.0 / 60.0, headless=False, training=True)
+
+        while self.game.state == self.mode_state:
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    self.set_state(GameStates.quitting)
+                    return
+                elif event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_SPACE:
+                        paused = not paused
+                    elif event.key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS, pygame.K_UP):
+                        speed_scale = min(4.0, round(speed_scale + 0.25, 2))
+                    elif event.key in (pygame.K_MINUS, pygame.K_KP_MINUS, pygame.K_DOWN):
+                        speed_scale = max(0.25, round(speed_scale - 0.25, 2))
+                    elif event.key == pygame.K_r:
+                        self.reset_game()
+                        self.init_queue()
+                        self.current_time = 0
+                        pending_actions.clear()
+                        active_placement = None
+                        last_piece_id = None
+                        state = self.update(fixed_dt=1.0 / 60.0, headless=False, training=True)
+                    elif event.key == pygame.K_v:
+                        self.reward_visualizer.visible = not self.reward_visualizer.visible
+                    elif event.key == pygame.K_t:
+                        self._watch_mode = False
+                        return
+
+            if not paused:
+                # Plan a fresh greedy placement whenever a new controllable piece is ready
+                if (
+                    not self.animate_line_clear
+                    and not pending_actions
+                    and active_placement is None
+                    and self.current_piece.state in (Tetrominos.falling, Tetrominos.locking)
+                    and id(self.current_piece) != last_piece_id
+                ):
+                    placements = generate_placements(state)
+                    if placements:
+                        cand_boards, cand_metas = encode_candidates(placements)
+                        state_board, state_meta = encode_critic_state(state)
+                        action_idx, _, _ = agent.choose_placement(
+                            cand_boards, cand_metas, state_board, state_meta, greedy=True
+                        )
+                        active_placement = placements[action_idx]
+                        pending_actions = reconstruct_path(state["placed_blocks"], self.current_piece, active_placement)
+                        last_piece_id = id(self.current_piece)
+                        last_action_ms = self.current_time
+
+                # Keep high-level gravity (Level 14-15 > 1 cell/frame) from dropping the piece mid-path
+                if (pending_actions or active_placement is not None) and self.current_piece.state in (
+                    Tetrominos.falling,
+                    Tetrominos.locking,
+                ):
+                    self.current_piece.acc = -gp.LEVEL_SPEED[self.level]
+
+                # Gently speed up AI move cadence at higher levels (feels natural like pro high-G play)
+                level_boost = 1.0 + 0.08 * self.level
+                step_delay = move_interval_ms / (speed_scale * level_boost)
+                if not self.animate_line_clear and (self.current_time - last_action_ms) >= step_delay:
+                    if pending_actions:
+                        act = pending_actions.pop(0)
+                        last_action_ms = self.current_time
+                        if act == Action.HARD_DROP:
+                            if active_placement is not None and active_placement.is_spin:
+                                self.last_spin_kick = f"{active_placement.shape}-SPIN\n"
+                            last_piece_id = id(self.current_piece)
+                            self.apply_actions([Action.HARD_DROP], headless=False, instant_move=False)
+                            active_placement = None
+                        elif act == Action.HOLD:
+                            self.apply_actions([Action.HOLD], headless=False, instant_move=True)
+                            if self.current_piece.state in (Tetrominos.falling, Tetrominos.locking):
+                                self.current_piece.acc = -gp.LEVEL_SPEED[self.level]
+                        else:
+                            self.apply_actions([act], headless=False, instant_move=True)
+                    elif active_placement is not None and self.current_piece.state in (
+                        Tetrominos.falling,
+                        Tetrominos.locking,
+                    ):
+                        # Final lock after a tuck or spin sequence (not a straight hard drop)
+                        if active_placement.is_spin:
+                            self.last_spin_kick = f"{active_placement.shape}-SPIN\n"
+                        last_piece_id = id(self.current_piece)
+                        self.current_piece.animate = False
+                        self.current_piece.reset_color()
+                        self.current_piece.set_blocks(self.placed_blocks)
+                        active_placement = None
+                        last_action_ms = self.current_time
+
+                state = self.update(fixed_dt=1.0 / 60.0, headless=False, training=True)
+                # Prevent Level 14-15 instant spawn-frame gravity drop before the AI plans the new piece
+                if (
+                    state["piece_placed"]
+                    and self.current_piece.state in (Tetrominos.falling, Tetrominos.locking)
+                    and int(self.current_piece.pivot[1]) > gp.SPAWN_LOCATION[1]
+                ):
+                    self.current_piece.set_pos(gp.SPAWN_LOCATION)
+                    self.current_piece.acc = 0
+
+                if state["done"]:
+                    if self.cleared_lines > best_lines:
+                        best_lines = self.cleared_lines
+                    print(f"[Watch] Game Over | Lines: {self.cleared_lines} | Score: {self.score} | Best: {best_lines}")
+                    self.reset_game()
+                    self.init_queue()
+                    self.current_time = 0
+                    pending_actions.clear()
+                    active_placement = None
+                    last_piece_id = None
+                    state = self.update(fixed_dt=1.0 / 60.0, headless=False, training=True)
+
+            status = "PAUSED" if paused else f"{speed_scale:.2f}x"
+            pygame.display.set_caption(
+                f"Tetris AI Watch [{status}] | Lines: {self.cleared_lines} (Best: {best_lines}) "
+                f"| Score: {self.score} | +/-: Speed | Space: Pause | T: Train"
+            )
+            self.draw()
+            pygame.display.flip()
+            self.game.clock.tick(gp.FPS)
 
     def loop(self):
         self.music_paused = True
         self.timer.start_timer()
+        # Start in Watch Mode if a compatible checkpoint was loaded, else start training the new model
+        self._watch_mode = bool(getattr(self.game, "loaded_checkpoint", False))
         while self.game.state == self.mode_state:
-            self.train_loop(self.game.agent)
+            if self._watch_mode:
+                self.watch_loop(self.game.agent)
+            else:
+                self.train_loop(self.game.agent)
         #     pygame.display.set_caption("Tetris FPS:" + str(round(self.game.clock.get_fps())))
         #     actions = self.get_input()
         #     self.apply_actions(actions)
